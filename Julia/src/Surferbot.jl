@@ -149,15 +149,16 @@ Base.@kwdef struct FlexibleParams{T<:Real}
     # keeps the uniform grid.
     dz_surface::Union{Nothing, T} = nothing
     z_growth::T = 1.1
-    # `:legacy` keeps the original uniform grid and the tanh(kH) >= 0.99 depth. `:deep` sets
+    # `:deep` (default) sets
     #   H = deep_X / min(k1, k2),   L_domain = 2H  (lateral walls at the distance H),
     # with k1 the deep-water gravity-capillary wavenumber and k2 = 1/(L_raft/2) the raft seen as
     # a volume source, so that e^{-deep_X} ~ 1% of the field is left at the bottom. The grid is a
     # geometric vertical grid (k*dz_surface = 0.1, growth z_growth) with raft edges on nodes.
+    # `:legacy` keeps the original uniform grid and the tanh(kH) >= 0.99 depth.
     # Explicit domain_depth / L_domain / dz_surface take precedence (docs/deep_water.md).
     # Global switches for scripts using Sweep.apply_parameter_overrides:
-    # SURFERBOT_GRID=deep and SURFERBOT_DEEP_X=<X>.
-    grid::Symbol = Symbol(get(ENV, "SURFERBOT_GRID", "legacy"))
+    # SURFERBOT_GRID=legacy|deep and SURFERBOT_DEEP_X=<X>.
+    grid::Symbol = Symbol(get(ENV, "SURFERBOT_GRID", "deep"))
     deep_X::T = parse(Float64, get(ENV, "SURFERBOT_DEEP_X", "4.5"))
     # Place the raft edges exactly on grid nodes (spacing 1/(n-1) in units of L, node at x=0).
     # The default grid has spacing ~1/n, so the edges generally fall between nodes.

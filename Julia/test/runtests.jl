@@ -1,5 +1,8 @@
 using Test
 
+# The suite was written for the uniform legacy grid; test_deep_grid.jl selects :deep explicitly.
+ENV["SURFERBOT_GRID"] = "legacy"
+
 include("test_package.jl")
 include("test_derive_params.jl")
 include("test_flexible_system.jl")

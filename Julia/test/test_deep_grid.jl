@@ -7,6 +7,12 @@ using Surferbot
 
 const _DG_EI0 = 3.0e9 * 3e-2 * 9e-4^3 / 12
 
+@testset "default grid is :deep" begin
+    withenv("SURFERBOT_GRID" => nothing) do
+        @test FlexibleParams().grid === :deep
+    end
+end
+
 @testset "grid = :deep geometry follows X" begin
     for X in (4.5, 14.0)
         p = FlexibleParams(grid = :deep, deep_X = X, motor_position = -0.012, EI = _DG_EI0, nu = 0.0)
