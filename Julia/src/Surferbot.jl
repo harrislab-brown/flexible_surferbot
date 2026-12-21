@@ -144,6 +144,25 @@ Base.@kwdef struct FlexibleParams{T<:Real}
     domain_depth::Union{Nothing, T} = nothing
     n::Union{Nothing, Int} = nothing
     Nz::Union{Nothing, Int} = nothing
+    # Geometric vertical grid: spacing `dz_surface` (m) at the free surface, growing by the
+    # factor `z_growth` per node down to `domain_depth`. `Nz` is then derived. `nothing`
+    # keeps the uniform grid.
+    dz_surface::Union{Nothing, T} = nothing
+    z_growth::T = 1.1
+    # `:deep` (default) sets
+    #   H = deep_X / min(k1, k2),   L_domain = 2H  (lateral walls at the distance H),
+    # with k1 the deep-water gravity-capillary wavenumber and k2 = 1/(L_raft/2) the raft seen as
+    # a volume source, so that e^{-deep_X} ~ 1% of the field is left at the bottom. The grid is a
+    # geometric vertical grid (k*dz_surface = 0.1, growth z_growth) with raft edges on nodes.
+    # `:legacy` keeps the original uniform grid and the tanh(kH) >= 0.99 depth.
+    # Explicit domain_depth / L_domain / dz_surface take precedence (docs/deep_water.md).
+    # Global switches for scripts using Sweep.apply_parameter_overrides:
+    # SURFERBOT_GRID=legacy|deep and SURFERBOT_DEEP_X=<X>.
+    grid::Symbol = Symbol(get(ENV, "SURFERBOT_GRID", "deep"))
+    deep_X::T = parse(Float64, get(ENV, "SURFERBOT_DEEP_X", "4.5"))
+    # Place the raft edges exactly on grid nodes (spacing 1/(n-1) in units of L, node at x=0).
+    # The default grid has spacing ~1/n, so the edges generally fall between nodes.
+    align_raft_edges::Bool = false
     ooa::Int = 4
     motor_inertia::T = 0.13e-3 * 2.5e-3
     motor_force::Union{Nothing, T} = nothing
@@ -242,6 +261,12 @@ function derive_params(params::FlexibleParams{T}) where {T<:Real}
     else
         params.domain_depth
     end
+    deep = params.grid === :deep
+    if deep && isnothing(params.domain_depth)
+        # H = X / min(k1, k2): k1 deep-water wavenumber, k2 = 1/(L/2) the raft as a volume source
+        k_dp = real(dispersion_k(params.omega, params.g, one(params.g), params.nu, params.sigma, params.rho; deep = true))
+        domain_depth = params.deep_X / min(k_dp, 2 / params.L_raft)
+    end
     k = dispersion_k(params.omega, params.g, domain_depth, params.nu, params.sigma, params.rho)
 
     res = 80
@@ -253,24 +278,56 @@ function derive_params(params::FlexibleParams{T}) where {T<:Real}
         params.n
     end
 
-    Nz = isnothing(params.Nz) ? ceil(Int, res * k_real * domain_depth) : params.Nz
+    dz_surface_eff = isnothing(params.dz_surface) ? (deep ? T(0.1) / k_real : nothing) : params.dz_surface
+    align_eff = params.align_raft_edges || deep
+    graded = !isnothing(dz_surface_eff)
+    Nz = if graded
+        r_g = params.z_growth
+        # at least 16 nodes: a very shallow bath with a coarse dz_surface would otherwise leave
+        # fewer points than the finite-difference stencil needs
+        max(16, 1 + ceil(Int, log(1 + domain_depth * log(r_g) / dz_surface_eff) / log(r_g)))
+    else
+        isnothing(params.Nz) ? ceil(Int, res * k_real * domain_depth) : params.Nz
+    end
     L_domain = if isnothing(params.L_domain)
-        min(3 * params.L_raft, round(20 * 2 * pi / k_real + params.L_raft; sigdigits=2))
+        L_def = min(3 * params.L_raft, round(20 * 2 * pi / k_real + params.L_raft; sigdigits=2))
+        deep ? max(L_def, 2 * domain_depth) : L_def
     else
         params.L_domain
     end
 
     Nx = round(Int, (n - 1) * L_domain / params.L_raft) + 1
-    L_domain_adim = T(Nx / n)
+    if align_eff
+        iseven(Nx) && (Nx += 1)
+        L_domain_adim = T((Nx - 1) / (n - 1))
+    else
+        L_domain_adim = T(Nx / n)
+    end
 
     x = collect(range(-L_domain_adim / 2, stop = L_domain_adim / 2, length = Nx))
     dx = x[2] - x[1]
 
-    z = collect(range(-domain_depth, stop = 0.0, length = Nz)) ./ L_c
-    dz = abs(z[2] - z[1])
+    if graded
+        # z(zeta) = -H (e^{beta(1-zeta)} - 1)/(e^beta - 1), zeta uniform on [0,1] (row 1 =
+        # bottom, row Nz = surface). dz_vec is dz/dm per node (m = row index), zfac = beta/(Nz-1)
+        # enters phi_zz = (phi_mm + zfac*phi_m)/dz_vec^2.
+        beta = (Nz - 1) * log(params.z_growth)
+        zeta = range(zero(beta), one(beta); length = Nz)
+        H_nd = domain_depth / L_c
+        z = collect(-H_nd .* (exp.(beta .* (1 .- zeta)) .- 1) ./ (exp(beta) - 1))
+        dz_vec = collect(H_nd * beta / (exp(beta) - 1) .* exp.(beta .* (1 .- zeta)) ./ (Nz - 1))
+        zfac = beta / (Nz - 1)
+        dz = dz_vec[end]
+    else
+        z = collect(range(-domain_depth, stop = 0.0, length = Nz)) ./ L_c
+        dz = abs(z[2] - z[1])
+        dz_vec = fill(dz, Nz)
+        zfac = zero(dz)
+    end
 
-    x_contact = abs.(x) .<= params.L_raft / (2 * L_c)
-    x_free = abs.(x) .> params.L_raft / (2 * L_c)
+    edge_tol = align_eff ? T(1e-9) : zero(T)
+    x_contact = abs.(x) .<= params.L_raft / (2 * L_c) + edge_tol
+    x_free = abs.(x) .> params.L_raft / (2 * L_c) + edge_tol
     x_free[1] = false
     x_free[end] = false
 
@@ -308,6 +365,8 @@ function derive_params(params::FlexibleParams{T}) where {T<:Real}
         z = z,
         dx = dx,
         dz = dz,
+        dz_vec = dz_vec,
+        zfac = zfac,
         x_contact = x_contact,
         x_free = x_free,
         loads = loads,
@@ -407,14 +466,18 @@ function assemble_flexible_system(params::FlexibleParams{T}) where {T<:Real}
     S12[CC[boundary_contact], :] .= 0
     S13[CC[boundary_contact], :] .= 0
 
-    # Fix 2: exact K̄ in edge condition — K̄·M_x = ∓(Λ/We)·φ_zx
+    # Exact K̄ in the edge condition. M_x = -σd η_x at BOTH edges: the capillary force on the
+    # raft is +σd η_x at the right edge and -σd η_x at the left, and the shear just inside
+    # the end is minus that force at the right edge, plus it at the left.
     # Left edge:  K̄·M_x + (Λ/We)·φ_zx = 0  →  S12 coeff = +(Λ/We)
-    # Right edge: K̄·M_x − (Λ/We)·φ_zx = 0  →  S12 coeff = −(Λ/We)
+    # Right edge: K̄·M_x + (Λ/We)·φ_zx = 0  →  S12 coeff = +(Λ/We)
+    # (Energy balance independent of σ and mirror symmetry of the thrust single this pair out;
+    # see test_energy_balance.jl and test_mirror_symmetry.jl.)
     edge_visc = Complex{T}(T(2) * inv_Re / derived.dx^2)
     S13[CC[1], :]   = Complex{T}(1im) .* DxRaft[1, :]   .- edge_visc .* Dx3Raft[1, :]
     S12[CC[1], L]   = (Lambda * inv_We) .* DxFree[end, :]
     S13[CC[end], :] = Complex{T}(1im) .* DxRaft[end, :] .- edge_visc .* Dx3Raft[end, :]
-    S12[CC[end], R] = (-Lambda * inv_We) .* DxFree[1, :]
+    S12[CC[end], R] = (Lambda * inv_We) .* DxFree[1, :]
 
     # K̄(M/κ) = φ_zxx — exact form; avoids the K̄⁻¹ ≈ -i approximation (valid only for Re → ∞)
     kappa_inv = T(1) ./ derived.kappa_vec
@@ -428,8 +491,14 @@ function assemble_flexible_system(params::FlexibleParams{T}) where {T<:Real}
 
     Dx, Dz = getNonCompactFDmatrix2D(derived.Nx, derived.Nz, T(1.0), T(1.0), 1, derived.params.ooa)
     Dxx, Dzz = getNonCompactFDmatrix2D(derived.Nx, derived.Nz, T(1.0), T(1.0), 2, derived.params.ooa)
-    ratio_sq = (derived.dx / derived.dz)^2
-    S11[idxBulk, :] = Dxx[idxBulk, :] + Dzz[idxBulk, :] * ratio_sq
+    hv = repeat(derived.dz_vec, derived.Nx)   # dz/dm at every node (z index runs fastest)
+    if iszero(derived.zfac)
+        ratio_sq = (derived.dx / derived.dz)^2
+        S11[idxBulk, :] = Dxx[idxBulk, :] + Dzz[idxBulk, :] * ratio_sq
+    else
+        Rz = Diagonal((derived.dx ./ hv[idxBulk]) .^ 2)
+        S11[idxBulk, :] = Dxx[idxBulk, :] + Rz * (Dzz[idxBulk, :] + derived.zfac * Dz[idxBulk, :])
+    end
     S12[idxBottom, :] = I_NP[idxBottom, :]
 
     S12[idxLeftEdge, :] .= 0
@@ -443,7 +512,7 @@ function assemble_flexible_system(params::FlexibleParams{T}) where {T<:Real}
     end
 
     S21 = Dz
-    S22 = -derived.dz .* I_NP
+    S22 = iszero(derived.zfac) ? -derived.dz .* I_NP : -sparse(Diagonal(hv))
 
     b = zeros(Complex{T}, system_size)
     b[CC] = -derived.dx^2 .* Complex{T}.(derived.loads)
